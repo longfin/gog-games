@@ -1,6 +1,6 @@
 # GOG Games
 
-Search GOG.com for games and DLC, compare regional prices, inspect your cart and prepare a link to add one selected edition. For games you own, preview offline installers, save a DLC or manual and verify the files later. This unofficial Agent Skill has no affiliation with GOG or CD PROJEKT.
+Search GOG.com for games and DLC, compare regional prices, inspect your cart and add one requested edition. For games you own, preview offline installers, save a DLC or manual and verify the files later. This unofficial Agent Skill has no affiliation with GOG or CD PROJEKT.
 
 ## Requirements and sign-in
 
@@ -33,7 +33,7 @@ Substitute `claude-code` or `openclaw` for `codex` to choose another agent. For 
 
 Local-source installation was tested with skills CLI 1.12.2 for all three agent targets. The command-line helpers were exercised directly. OpenClaw also supports a workspace copy at `skills/gog-games/`. [Codex skills](https://developers.openai.com/codex/skills) · [Claude Code skills](https://code.claude.com/docs/en/skills) · [OpenClaw skills](https://docs.openclaw.ai/tools/skills)
 
-## Search the store and prepare a cart link
+## Search the store and add one product
 
 Run these commands from the installed skill directory. Use a search title and numeric product ID from the same result page. The example ID is synthetic.
 
@@ -42,10 +42,12 @@ python3 scripts/store.py search --query 'Example' --country US --currency USD
 python3 scripts/store.py search --query 'Example' --account
 python3 scripts/store.py cart
 python3 scripts/store.py preview --query 'Example' --product-id 101
-python3 scripts/store.py link --query 'Example' --product-id 101 --plan 'COPIED_FINGERPRINT'
+python3 scripts/store.py add --query 'Example' --product-id 101 --plan 'COPIED_FINGERPRINT'
 ```
 
-The link command rechecks the exact offer, ownership and cart membership. Open the returned URL yourself in the browser signed into the same account. Then run `python3 scripts/store.py check --product-id 101` to confirm the item is present. Every CLI operation is read-only on GOG. [Regional pricing, credentials and cart support](references/store.md)
+Only `add` changes the cart. It rechecks the account, exact offer, ownership and membership, sends one request through the existing website session, then reads the cart to confirm that the selected product and all previous items are present. An `unconfirmed` result calls for a read-only `cart` or `check --product-id 101` before taking any further action.
+
+This is an unofficial integration with GOG's own storefront route. For a manual alternative, use `link` in place of `add`. That command only returns the URL for you to open yourself. [Regional pricing, credentials and cart support](references/store.md)
 
 ## Download and verify owned files
 

@@ -1,4 +1,4 @@
-"""Search GOG offers, inspect a cart and prepare a user-opened add link."""
+"""Search GOG offers, inspect a cart or add one reviewed product."""
 import hashlib
 import json
 import os
@@ -12,7 +12,7 @@ from gog import Error, Parser, run_cli
 
 STORE = "https://www.gog.com"
 EMBED = "https://embed.gog.com"
-# Only these read operations may reach the transport. Cart links are output data.
+# Read-only URL allowlist. The add operation builds its own fixed URL.
 READ_URLS = {
     "catalog": "https://catalog.gog.com/v1/catalog",
     "profile": EMBED + "/userData.json",
@@ -27,28 +27,46 @@ def product_id(value):
     return str(value)
 
 
-def read_json(resource, params=None):
-    url = READ_URLS[resource]
+def session_jar():
+    config = Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config")
+    jar = config / "lgogdownloader" / "cookies.txt"
+    if not config.is_absolute() or "=" in str(jar):
+        raise Error("Unsupported LGOGDownloader configuration path.")
+    if not jar.is_file():
+        raise Error("No active LGOGDownloader website session.")
+    return jar
+
+
+def curl_args(jar=None):
     args = ["curl", "--disable", "--silent", "--globoff", "--proto", "=https",
+            "--max-redirs", "0", "--retry", "0",
             "--max-time", "25", "--header", "Accept: application/json",
             "--header", "Cache-Control: no-cache", "--write-out", "\n%{http_code}"]
-    if resource == "catalog":
-        url += "?" + urlencode(params)
-    else:
-        config = Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config")
-        jar = config / "lgogdownloader" / "cookies.txt"
-        if not config.is_absolute() or "=" in str(jar):
-            raise Error("Unsupported LGOGDownloader configuration path.")
-        if not jar.is_file():
-            raise Error("No active LGOGDownloader website session.")
+    if jar is not None:
         # curl reads its native cookie format directly. Never copy, print or
         # update the jar, follow redirects, or send it to the catalog host.
         args.extend(["--cookie", str(jar)])
+    return args
+
+
+def run_curl(args, session_fd=None):
+    if session_fd is not None:
+        os.lseek(session_fd, 0, os.SEEK_SET)
     try:
-        proc = subprocess.run([*args, "--url", url], stdin=subprocess.DEVNULL,
-                              stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+        return subprocess.run(args, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                              stderr=subprocess.DEVNULL, pass_fds=() if session_fd is None else (session_fd,))
     except FileNotFoundError:
         raise Error("Install curl and ensure it is on PATH.") from None
+
+
+def read_json(resource, params=None, *, session_fd=None):
+    url = READ_URLS[resource]
+    if resource == "catalog":
+        url += "?" + urlencode(params)
+        proc = run_curl([*curl_args(), "--url", url])
+    else:
+        jar = session_jar() if session_fd is None else f"/dev/fd/{session_fd}"
+        proc = run_curl([*curl_args(jar), "--url", url], session_fd)
     body, _, status = proc.stdout.rpartition(b"\n")
     if status in {b"401", b"403"} and resource != "catalog":
         raise Error("GOG website session is signed out or access was denied.")
@@ -60,11 +78,13 @@ def read_json(resource, params=None):
     return data
 
 
-def profile():
-    data = read_json("profile")
+def profile(session_fd=None):
+    data = read_json("profile", session_fd=session_fd)
     if data.get("isLoggedIn") is not True:
         raise Error("GOG website session is signed out.")
-    return {"country": data["country"], "currency": data["selectedCurrency"]["code"],
+    account = str(data.get("userId", ""))
+    return {"account": account if re.fullmatch(r"[1-9][0-9]{0,19}", account) else None,
+            "country": data["country"], "currency": data["selectedCurrency"]["code"],
             "cart_checksum": data["checksum"]["cart"],
             "offers": data.get("personalizedProductPrices")}
 
@@ -76,9 +96,9 @@ def owned_ids():
     return {product_id(i) for i in ids}
 
 
-def cart_state():
-    data = read_json("cart")
-    user = profile()
+def cart_state(session_fd=None):
+    data = read_json("cart", session_fd=session_fd)
+    user = profile(session_fd)
     rows = data["cart"]
     if isinstance(rows, dict):
         rows = list(rows.values())
@@ -174,6 +194,62 @@ def personalized(offers, pid):
     return None
 
 
+def add_url(pid):
+    return EMBED + "/cart/add/" + product_id(pid)
+
+
+def add_once(pid, quote, account):
+    if account is None:
+        raise Error("The session account could not be identified. Use the manual link instead.")
+    jar = session_jar()
+    # Keep the checked jar open so a simultaneous sign-in cannot replace the
+    # filename between the final account check and curl opening its cookies.
+    with jar.open("rb") as session:
+        fd = session.fileno()
+        initial = os.fstat(fd)
+        user, before = cart_state(fd)
+        current = jar.stat()
+        if (not os.path.samestat(initial, current) or initial.st_ctime_ns != current.st_ctime_ns
+                or user["account"] != account or user["country"] != quote["market"]["country"]
+                or user["currency"] != quote["market"]["currency"]
+                or personalized(user["offers"], pid) is not False):
+            raise Error("The account or offer changed. Preview again.")
+        if pid in before:
+            return {**quote, "in_cart": True, "status": "already_in_cart"}
+        args = [*curl_args(f"/dev/fd/{fd}"), "--http1.1", "--url", add_url(pid)]
+        proc = run_curl(args, fd)
+
+    # A login page can also return HTTP 200. Require the website's JSON cart
+    # acknowledgment as well as an independent authenticated read.
+    body, _, http_status = proc.stdout.rpartition(b"\n")
+    acknowledged = False
+    if proc.returncode == 0 and http_status == b"200":
+        try:
+            rows = json.loads(body)["cart"]
+            entries = rows.values() if isinstance(rows, dict) else rows
+            acknowledged = any(product_id(row["id"]) == pid for row in entries)
+        except (Error, ValueError, KeyError, TypeError):
+            pass
+    result = {**quote, "status": "unconfirmed", "in_cart": None, "previous_items_preserved": None}
+    try:
+        after_user, after = cart_state()
+    except (Error, OSError, ValueError, KeyError, TypeError):
+        return {**result, "reason": "cart_readback_unavailable"}
+    if after_user["account"] != account:
+        return {**result, "reason": "account_changed"}
+    present = pid in after
+    preserved = before.keys() <= after.keys()
+    result.update(in_cart=present, previous_items_preserved=preserved)
+    if not preserved:
+        return {**result, "reason": "prior_items_missing"}
+    if acknowledged and present:
+        return {**result, "status": "added"}
+    if http_status in {b"401", b"403", b"429"} or http_status.startswith(b"3"):
+        return {**result, "reason": "website_access_requires_user_action",
+                "next_step": "Review the cart on GOG. If the item is absent, use the manual link."}
+    return {**result, "reason": "request_or_membership_unconfirmed"}
+
+
 def selection(args):
     pid = product_id(args.product_id)
     user, cart = cart_state()
@@ -198,29 +274,31 @@ def selection(args):
     quote = {"market": region, "product": selected, "owned": owned, "in_cart": pid in cart, "status": state}
     if state != "ready_for_review":
         return quote
-    token = hashlib.sha256(json.dumps(quote, sort_keys=True).encode()).hexdigest()
+    token = hashlib.sha256(json.dumps([user["account"], quote], sort_keys=True).encode()).hexdigest()
     if args.command == "preview":
         return {**quote, "plan": token}
     if args.plan != token:
-        raise Error("The reviewed product, edition, price or market changed. Preview again.")
-    return {**quote, "status": "awaiting_user_action", "add_to_cart_url": EMBED + "/cart/add/" + pid}
+        raise Error("The reviewed account, product, edition, price or market changed. Preview again.")
+    if args.command == "add":
+        return add_once(pid, quote, user["account"])
+    return {**quote, "status": "awaiting_user_action", "add_to_cart_url": add_url(pid)}
 
 
 def main():
     parser = Parser(description=__doc__, allow_abbrev=False)
     modes = parser.add_subparsers(dest="command", required=True)
-    for cmd in ("search", "preview", "link", "cart", "check"):
+    for cmd in ("search", "preview", "link", "add", "cart", "check"):
         sub = modes.add_parser(cmd, allow_abbrev=False)
-        if cmd in ("search", "preview", "link"):
+        if cmd in ("search", "preview", "link", "add"):
             sub.add_argument("--query", required=True, help="Catalog title search string")
             sub.add_argument("--page", type=int, default=1)
             sub.add_argument("--country", help="Two-letter country code")
             sub.add_argument("--currency", help="Three-letter currency code")
-        if cmd in ("preview", "link", "check"):
+        if cmd in ("preview", "link", "add", "check"):
             sub.add_argument("--product-id", required=True, help="Exact numeric store ID")
         if cmd == "search":
             sub.add_argument("--account", action="store_true", help="Include exact-ID ownership and cart membership")
-        if cmd == "link":
+        if cmd in ("link", "add"):
             sub.add_argument("--plan", required=True, help="Fingerprint from the matching preview")
     args = parser.parse_args()
     if args.command == "search":

@@ -1,6 +1,6 @@
 # Store and cart
 
-`scripts/store.py` returns JSON and uses curl for HTTPS reads. GOG's public catalog covers games, packs, DLC and extras. Store product IDs are numeric. The library and download helpers use ownership slugs.
+`scripts/store.py` returns JSON and uses curl for HTTPS. GOG's public catalog covers games, packs, DLC and extras. Store product IDs are numeric. The library and download helpers use ownership slugs.
 
 | Command | Result |
 | --- | --- |
@@ -9,6 +9,7 @@
 | `cart` | Product IDs and titles in the authenticated cart. |
 | `preview --query TEXT --product-id ID` | Reads the same catalog page and account state. An eligible offer includes a plan fingerprint. Repeat the search page and market options if used. |
 | `link --query TEXT --product-id ID --plan PLAN` | Refreshes the selection and returns a single-product GOG add URL for the user. |
+| `add --query TEXT --product-id ID --plan PLAN` | On an explicit request, adds one reviewed product through the authenticated website session and reads back the cart. |
 | `check --product-id ID` | Reads current membership. A present ID confirms cart contents at the time of the read. |
 
 The price fields contain decimal amounts in the requested currency and GOG's advertised discount percentage. Missing prices and discount percentages are null. The complete store title identifies the edition when GOG supplies no separate edition name. A bundle's ownership flag applies to the bundle ID. A user may own some of its components separately.
@@ -21,6 +22,8 @@ GOG documents adding individual titles through its storefront and store widget. 
 
 The public catalog at `catalog.gog.com/v1/catalog` and the authenticated reads at `embed.gog.com/userData.json`, `/user/data/games` and `/cart` are first-party website interfaces. Their response shapes can change. The helper passes LGOGDownloader's existing website cookie file directly to curl for the three fixed authenticated reads. The public catalog request carries no account cookies. The skill does not ask for authentication material or use browser cookie exports. If the website session is unavailable, report the status. [LGOGDownloader 3.21 session configuration](https://github.com/Sude-/lgogdownloader/blob/v3.21/main.cpp)
 
-GOG's storefront menu uses the single-product `/cart/add/{product_id}` route on its embed host. Opening it can change the cart even via GET. Present the URL as code for the user to copy into their signed-in browser. Never fetch, preflight, unfurl, retry or open that URL on the user's behalf. The helper does not replace the cart, remove products, create orders, claim games or handle payment. After the user opens the link, run `check` with the same ID. An absent result or unreadable session means the addition is unconfirmed. [GOG storefront menu client](https://menu-static.gog-statics.com/assets/js/v3/bundle_min.e4f07e7a.js)
+GOG's storefront menu uses a GET on the single-product `/cart/add/{product_id}` route on its embed host. The unofficial `add` command uses this website interface through the existing LGOGDownloader website session. It accepts an exact numeric ID, binds the preview to the account and reviewed offer, rechecks the cart, and sends at most one HTTPS request to the fixed add route. curl follows no redirects and performs no retries. The helper cannot reserve a price between review and addition. [GOG storefront menu client](https://menu-static.gog-statics.com/assets/js/v3/bundle_min.e4f07e7a.js)
 
-Public regional searches and signed-in cart and ownership reads were exercised live. Link generation, a simulated user opening the link, duplicate detection, changed-price rejection and the subsequent membership check were exercised with synthetic data.
+An `added` result requires a successful response identifying the product and an independent matching-account cart read with the target present and every prior item preserved. A timeout, challenge, missing item or ambiguous result can leave the cart changed. Check `in_cart` and `previous_items_preserved`; null means unknown. Read the cart before considering manual action. The helper does not undo or repeat the operation, remove products, create orders, claim games or handle payment.
+
+For the manual flow, `link` only prints a URL. Present it as code for the user to copy into their signed-in browser. Avoid fetching or unfurling it. When a session expires or access is blocked, the user can inspect their cart and use the official product page themselves. Automated tests exercise writes and failure cases against synthetic fixtures.

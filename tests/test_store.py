@@ -25,7 +25,8 @@ class StoreCLI(unittest.TestCase):
         self.enter(patch.dict(os.environ, XDG_CONFIG_HOME=str(config)))
         self.enter(patch.object(subprocess, "run", side_effect=self.respond))
         self.reads = []
-        self.profile = {"isLoggedIn": True, "country": "US", "selectedCurrency": {"code": "USD"},
+        self.write = None
+        self.profile = {"isLoggedIn": True, "userId": "90001", "country": "US", "selectedCurrency": {"code": "USD"},
                         "checksum": {"cart": "snapshot"}, "personalizedProductPrices": [],
                         "email": "PRIVATE_FIXTURE"}
         self.cart = {"cart": {"222": {"id": 222, "title": "Existing item"}}, "checksum": "snapshot"}
@@ -48,6 +49,9 @@ class StoreCLI(unittest.TestCase):
         self.assertEqual(args[:2], ["curl", "--disable"])
         self.assertNotIn("--location", args)
         self.assertNotIn("--cookie-jar", args)
+        self.assertEqual(args[args.index("--retry") + 1], "0")
+        self.assertEqual(args[args.index("--max-redirs") + 1], "0")
+        self.assertEqual(args[args.index("--proto") + 1], "=https")
         url = urlsplit(args[args.index("--url") + 1])
         self.assertEqual(url.scheme, "https")
         self.reads.append(url.path)
@@ -60,7 +64,18 @@ class StoreCLI(unittest.TestCase):
             data = {"products": self.rows, "pages": 1}
         else:
             self.assertEqual(url.hostname, "embed.gog.com")
-            self.assertEqual(args[args.index("--cookie")+1], self.jar)
+            if kwargs.get("pass_fds"):
+                fd, = kwargs["pass_fds"]
+                self.assertEqual(args[args.index("--cookie")+1], f"/dev/fd/{fd}")
+                self.assertTrue(os.path.samestat(os.fstat(fd), os.stat(self.jar)))
+            else:
+                self.assertEqual(args[args.index("--cookie")+1], self.jar)
+            if url.path == "/cart/add/101":
+                self.assertEqual(url.geturl(), "https://embed.gog.com/cart/add/101")
+                self.assertTrue(kwargs["pass_fds"])
+                self.assertIn("--http1.1", args)
+                self.assertIsNotNone(self.write, "Read-only flow attempted a write")
+                return self.write(args)
             data = {"/cart": self.cart, "/userData.json": self.profile,
                     "/user/data/games": {"owned": self.owned}}[url.path]
         return subprocess.CompletedProcess(args, 0, (json.dumps(data)+"\n200").encode())
@@ -69,7 +84,128 @@ class StoreCLI(unittest.TestCase):
         with patch.object(sys, "argv", ["store.py", *args]):
             result = store.main()
         self.assertNotIn("PRIVATE_FIXTURE", json.dumps(result))
+        self.assertNotIn("90001", json.dumps(result))
         return result
+
+    def accept(self, args):
+        self.cart["cart"]["101"] = {"id": "101", "title": "Example"}
+        return subprocess.CompletedProcess(args, 0, (json.dumps(self.cart) + "\n200").encode())
+
+    def add(self, token):
+        return self.cli("add", *self.base, "--plan", token)
+
+    def test_explicit_add_confirms_membership_and_preservation(self):
+        token = self.cli("preview", *self.base)["plan"]
+        self.write = self.accept
+        result = self.add(token)
+        self.assertEqual(result["status"], "added")
+        self.assertTrue(result["in_cart"] and result["previous_items_preserved"])
+        self.assertEqual(self.reads[-3:], ["/cart/add/101", "/cart", "/userData.json"])
+        self.assertEqual(self.add(token)["status"], "already_in_cart")
+        self.assertEqual(self.reads.count("/cart/add/101"), 1)
+
+    def test_add_rechecks_account_and_offer(self):
+        token = self.cli("preview", *self.base)["plan"]
+        self.profile["userId"] = "90002"
+        with self.assertRaises(Error):
+            self.add(token)
+        self.profile["userId"] = "90001"
+        self.rows[0]["price"]["finalMoney"]["amount"] = "5.00"
+        with self.assertRaises(Error):
+            self.add(token)
+        self.profile.pop("userId")
+        token = self.cli("preview", *self.base)["plan"]
+        with self.assertRaisesRegex(Error, "manual link"):
+            self.add(token)
+        self.assertNotIn("/cart/add/101", self.reads)
+
+    def test_add_stops_if_account_switches_during_preflight(self):
+        token = self.cli("preview", *self.base)["plan"]
+        user, cart = store.cart_state()
+        switched = dict(user, account="90002")
+        with patch.object(store, "cart_state", side_effect=[(user, cart), (switched, cart)]):
+            with self.assertRaises(Error):
+                self.add(token)
+        self.assertNotIn("/cart/add/101", self.reads)
+
+    def test_ambiguous_add_is_never_retried(self):
+        token = self.cli("preview", *self.base)["plan"]
+        for body, exitcode in ((b"PRIVATE_FIXTURE\n302", 0), (b"PRIVATE_FIXTURE\n403", 0),
+                               (b"PRIVATE_FIXTURE\n429", 0), (b"\n000", 28),
+                               (b"<login>PRIVATE_FIXTURE\n200", 0), (b'{"cart":{}}\n200', 0)):
+            with self.subTest(body=body):
+                self.reads.clear()
+                self.write = lambda args: subprocess.CompletedProcess(args, exitcode, body)
+                result = self.add(token)
+                self.assertEqual(result["status"], "unconfirmed")
+                self.assertFalse(result["in_cart"])
+                self.assertEqual(self.reads.count("/cart/add/101"), 1)
+
+    def test_add_refuses_session_file_replacement(self):
+        token = self.cli("preview", *self.base)["plan"]
+        read_cart = store.cart_state
+        calls = []
+        def rotated_cart(fd=None):
+            state = read_cart(fd)
+            calls.append(True)
+            if len(calls) == 2:
+                replacement = Path(self.jar).with_name("replacement")
+                replacement.write_text("new session")
+                replacement.replace(self.jar)
+            return state
+        with patch.object(store, "cart_state", side_effect=rotated_cart):
+            with self.assertRaises(Error):
+                self.add(token)
+        self.assertNotIn("/cart/add/101", self.reads)
+
+    def test_add_blocks_unsafe_or_ineligible_selection(self):
+        token = self.cli("preview", *self.base)["plan"]
+        for pid in ("101/102", "https://elsewhere.invalid", ""):
+            with self.assertRaises(Error):
+                self.cli("add", "--query", "Example", "--product-id", pid, "--plan", token)
+        self.assertEqual(self.cli("add", *self.base, "--currency", "EUR", "--plan", token)["status"],
+                         "different_account_market")
+        self.owned.append("101")
+        self.assertEqual(self.add(token)["status"], "already_owned")
+        self.owned.remove("101")
+        self.rows[0]["price"]["finalMoney"]["amount"] = "0"
+        self.assertEqual(self.add(token)["status"], "no_eligible_paid_offer")
+        self.assertNotIn("/cart/add/101", self.reads)
+
+    def test_add_handles_failed_readback_after_accepted_request(self):
+        token = self.cli("preview", *self.base)["plan"]
+        def expire(args):
+            self.profile["isLoggedIn"] = False
+            return self.accept(args)
+        self.write = expire
+        result = self.add(token)
+        self.assertEqual(result["status"], "unconfirmed")
+        self.assertIsNone(result["in_cart"])
+        self.assertIsNone(result["previous_items_preserved"])
+        self.assertEqual(self.reads.count("/cart/add/101"), 1)
+
+    def test_add_requires_independent_readback(self):
+        token = self.cli("preview", *self.base)["plan"]
+        self.write = lambda args: subprocess.CompletedProcess(args, 0, b'{"cart":[{"id":"101"}]}\n200')
+        self.assertEqual(self.add(token)["status"], "unconfirmed")
+        def lose_previous(args):
+            self.cart["cart"].clear()
+            return self.accept(args)
+        self.write = lose_previous
+        result = self.add(token)
+        self.assertTrue(result["in_cart"])
+        self.assertFalse(result["previous_items_preserved"])
+        self.assertEqual(result["status"], "unconfirmed")
+
+    def test_add_does_not_attribute_another_accounts_cart(self):
+        token = self.cli("preview", *self.base)["plan"]
+        def switch_account(args):
+            self.profile["userId"] = "90002"
+            return self.accept(args)
+        self.write = switch_account
+        result = self.add(token)
+        self.assertEqual(result["reason"], "account_changed")
+        self.assertIsNone(result["in_cart"])
 
     def test_public_search_never_uses_session(self):
         result = self.cli("search", "--query", "Example", "--country", "US", "--currency", "USD")

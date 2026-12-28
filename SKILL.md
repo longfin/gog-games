@@ -1,6 +1,6 @@
 ---
 name: gog-games
-description: Search the GOG store and owned library, compare regional prices and editions, check a cart, prepare a user-opened add link, and download and verify selected offline installers or extras.
+description: Search the GOG store and owned library, compare regional prices and editions, check a cart, add one requested product, and download and verify selected offline installers or extras.
 ---
 
 # GOG Games
@@ -11,8 +11,8 @@ Run the Python helpers relative to this skill's directory. A command named `gog`
 
 1. Search the public store with `python3 scripts/store.py search --query 'title' --country US --currency USD`, using the requested market. Use `--account` for the user's active market, exact-ID ownership and cart membership. Show the ID, title, edition, product type, price and discount. If several editions fit, ask which one.
 2. Read the current cart with `python3 scripts/store.py cart`. For a selected offer, run `preview --query 'title' --product-id ID` with the same script and page. Stop after the preview for a price or availability question. If sign-in is required, report the status.
-3. When the user requests adding this exact product, repeat the selection using `link` and `--plan PLAN`. If the offer changed, present the new preview for review. Present an eligible add URL as code for the user to open themselves in the same GOG account. Never visit or preview the URL. An issued link means the user's action is pending.
-4. After the user opens it, run `python3 scripts/store.py check --product-id ID` and report the observed membership. [Store commands and support boundaries](references/store.md)
+3. Only when the user explicitly asks to put the selected product in their cart, run `add --query 'title' --product-id ID --plan PLAN` once with the reviewed page and market. If the account or offer changed, present the fresh preview for review before adding. Report `added` only when the command confirms the target and all previous cart items. For `unconfirmed`, report the observed membership and preservation fields. Use read-only `cart` or `check` to investigate. Never retry a write automatically.
+4. For a user-opened alternative, use `link` with the reviewed selection and plan. Present the returned URL as code for the user to open themselves in the same account. Opening it can add the product. If GOG requires sign-in or blocks access, report the status and direct the user to the manual store flow. After manual action, use `check --product-id ID` for membership. [Store commands and support boundaries](references/store.md)
 
 ## Owned library and offline files
 
