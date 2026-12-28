@@ -1,6 +1,6 @@
 # GOG Games
 
-Search GOG.com for games and DLC, compare regional prices, inspect your cart and add one requested edition. For games you own, preview offline installers, save a DLC or manual and verify the files later. This unofficial Agent Skill has no affiliation with GOG or CD PROJEKT.
+Search GOG.com for games and DLC, compare regional prices, inspect your cart and add or remove one requested edition. For games you own, preview offline installers, save a DLC or manual and verify the files later. This unofficial Agent Skill has no affiliation with GOG or CD PROJEKT.
 
 ## Requirements and sign-in
 
@@ -45,9 +45,21 @@ python3 scripts/store.py preview --query 'Example' --product-id 101
 python3 scripts/store.py add --query 'Example' --product-id 101 --plan 'COPIED_FINGERPRINT'
 ```
 
-Only `add` changes the cart. It rechecks the account, exact offer, ownership and membership, sends one request through the existing website session, then reads the cart to confirm that the selected product and all previous items are present. An `unconfirmed` result calls for a read-only `cart` or `check --product-id 101` before taking any further action.
+The `add` command rechecks the account, exact offer, ownership and membership, sends one request through the existing website session, then reads the cart to confirm that the selected product and all previous items are present. An `unconfirmed` result calls for a read-only `cart` or `check --product-id 101` before taking any further action.
 
 This is an unofficial integration with GOG's own storefront route. For a manual alternative, use `link` in place of `add`. That command only returns the URL for you to open yourself. [Regional pricing, credentials and cart support](references/store.md)
+
+## Remove one cart item
+
+List the cart and select the exact ID for the requested edition. The preview is read-only. Use its plan only when you want to remove that item.
+
+```sh
+python3 scripts/store.py cart
+python3 scripts/store.py preview-remove --product-id 222
+python3 scripts/store.py remove --product-id 222 --plan 'COPIED_REMOVAL_PLAN'
+```
+
+A changed cart requires a fresh preview. An absent target produces `already_absent` without sending a removal. After a single removal request, `removed` means both GOG's response and a separate account cart read contained exactly the expected remaining products. For `unconfirmed`, inspect the cart before deciding what to do next. Removal was tested with synthetic carts and network access disabled.
 
 ## Download and verify owned files
 

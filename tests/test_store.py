@@ -70,8 +70,8 @@ class StoreCLI(unittest.TestCase):
                 self.assertTrue(os.path.samestat(os.fstat(fd), os.stat(self.jar)))
             else:
                 self.assertEqual(args[args.index("--cookie")+1], self.jar)
-            if url.path == "/cart/add/101":
-                self.assertEqual(url.geturl(), "https://embed.gog.com/cart/add/101")
+            if url.path in {"/cart/add/101", "/cart/remove/222"}:
+                self.assertEqual(url.geturl(), "https://embed.gog.com" + url.path)
                 self.assertTrue(kwargs["pass_fds"])
                 self.assertIn("--http1.1", args)
                 self.assertIsNotNone(self.write, "Read-only flow attempted a write")
@@ -93,6 +93,133 @@ class StoreCLI(unittest.TestCase):
 
     def add(self, token):
         return self.cli("add", *self.base, "--plan", token)
+
+    def preview_remove(self):
+        return self.cli("preview-remove", "--product-id", "222")
+
+    def remove(self, token):
+        return self.cli("remove", "--product-id", "222", "--plan", token)
+
+    def accept_removal(self, args):
+        self.cart["cart"].pop("222")
+        return subprocess.CompletedProcess(args, 0, (json.dumps(self.cart) + "\n200").encode())
+
+    def test_remove_one_reviewed_edition_and_preserve_other_edition(self):
+        self.cart["cart"]["222"].update(title="Example Deluxe", edition="Deluxe")
+        self.cart["cart"]["444"] = {"id": 444, "title": "Example Standard"}
+        preview = self.preview_remove()
+        self.assertEqual(self.reads, ["/cart", "/userData.json"])
+        self.assertEqual(preview["product"]["edition"], "Deluxe")
+        self.assertEqual(preview["other_item_count"], 1)
+        self.write = self.accept_removal
+        result = self.remove(preview["plan"])
+        self.assertEqual(result["status"], "removed")
+        self.assertTrue(result["other_items_preserved"])
+        self.assertFalse(result["in_cart"])
+        self.assertEqual(self.reads[-3:], ["/cart/remove/222", "/cart", "/userData.json"])
+        self.assertEqual(set(self.cart["cart"]), {"444"})
+        self.assertEqual(self.remove(preview["plan"])["status"], "already_absent")
+        self.assertNotIn("plan", self.preview_remove())
+        self.assertEqual(self.reads.count("/cart/remove/222"), 1)
+
+    def test_remove_last_item_by_its_exact_id(self):
+        self.write = self.accept_removal
+        self.assertEqual(self.remove(self.preview_remove()["plan"])["status"], "removed")
+        self.assertEqual(self.cli("cart")["items"], [])
+
+    def test_remove_plan_binds_action_id_account_and_cart(self):
+        token = self.preview_remove()["plan"]
+        other_action = self.cli("preview", *self.base)["plan"]
+        with self.assertRaises(Error):
+            self.remove(other_action)
+        self.cart["cart"]["444"] = {"id": "444", "title": "Example Standard"}
+        with self.assertRaises(Error):
+            self.remove(token)
+        with self.assertRaises(Error):
+            self.cli("remove", "--product-id", "444", "--plan", self.preview_remove()["plan"])
+        self.cart["cart"].pop("444")
+        self.profile["userId"] = "90002"
+        with self.assertRaises(Error):
+            self.remove(token)
+        self.profile["userId"] = "90001"
+        self.profile["checksum"]["cart"] = self.cart["checksum"] = "changed"
+        with self.assertRaises(Error):
+            self.remove(token)
+        token = self.preview_remove()["plan"]
+        self.cart["cart"]["222"]["title"] = "Different edition"
+        with self.assertRaises(Error):
+            self.remove(token)
+        self.assertNotIn("/cart/remove/222", self.reads)
+
+    def test_remove_requires_unambiguous_authenticated_single_id(self):
+        for pid in ("", "222/444", "all", "Existing item"):
+            with self.assertRaises(Error):
+                self.cli("remove", "--product-id", pid, "--plan", "invalid")
+        self.assertFalse(self.reads)
+        self.cart["cart"] = [self.cart["cart"]["222"]] * 2
+        with self.assertRaises(Error):
+            self.preview_remove()
+        self.cart["cart"] = self.cart["cart"][:1]
+        self.profile.pop("userId")
+        with self.assertRaises(Error):
+            self.remove("invalid")
+        self.profile["isLoggedIn"] = False
+        with self.assertRaisesRegex(Error, "signed out"):
+            self.remove("invalid")
+        self.assertNotIn("/cart/remove/222", self.reads)
+
+    def test_remove_rejects_ambiguous_responses_and_never_retries(self):
+        token = self.preview_remove()["plan"]
+        for code, payload in ((0, b"\n302"), (0, b"denied\n403"), (28, b"\n000"),
+                              (0, b"<login>\n200"), (0, b'{"cart":null}\n200'),
+                              (0, b'{"cart":[]}\n200')):
+            with self.subTest(code=code, payload=payload):
+                self.reads.clear()
+                self.write = lambda args: subprocess.CompletedProcess(args, code, payload)
+                result = self.remove(token)
+                self.assertEqual(result["status"], "unconfirmed")
+                self.assertTrue(result["in_cart"])
+                self.assertEqual(self.reads.count("/cart/remove/222"), 1)
+
+    def test_remove_checks_other_items_and_handles_failed_readback(self):
+        self.cart["cart"]["444"] = {"id": "444", "title": "Example Standard"}
+        def lose_other(args):
+            response = self.accept_removal(args)
+            del self.cart["cart"]["444"]
+            return response
+        self.write = lose_other
+        result = self.remove(self.preview_remove()["plan"])
+        self.assertEqual(result["status"], "unconfirmed")
+        self.assertFalse(result["other_items_preserved"])
+        self.assertFalse(result["in_cart"])
+        for failure in ("switch", "expire"):
+            self.profile.update(isLoggedIn=True, userId="90001")
+            self.cart["cart"]["222"] = {"id": "222", "title": "Existing item"}
+            def change_session(args):
+                self.profile.update(userId="90002", isLoggedIn=failure != "expire")
+                return self.accept_removal(args)
+            self.write = change_session
+            result = self.remove(self.preview_remove()["plan"])
+            self.assertEqual(result["status"], "unconfirmed")
+            self.assertIsNone(result["in_cart"])
+            self.assertIsNone(result["other_items_preserved"])
+
+    def test_observed_absence_alone_cannot_confirm_removal(self):
+        for scenario in ("bad_acknowledgment", "concurrent_addition"):
+            self.cart["cart"] = {"222": {"id": "222", "title": "Existing item"}}
+            def uncertain(args):
+                acknowledgment = self.accept_removal(args)
+                if scenario == "bad_acknowledgment":
+                    return subprocess.CompletedProcess(args, 0, b"<login>\n200")
+                self.cart["cart"]["444"] = {"id": "444", "title": "Concurrent item"}
+                return acknowledgment
+            self.write = uncertain
+            self.reads.clear()
+            result = self.remove(self.preview_remove()["plan"])
+            self.assertEqual(result["status"], "unconfirmed")
+            self.assertFalse(result["in_cart"])
+            self.assertTrue(result["other_items_preserved"])
+            self.assertEqual(self.reads.count("/cart/remove/222"), 1)
 
     def test_explicit_add_confirms_membership_and_preservation(self):
         token = self.cli("preview", *self.base)["plan"]

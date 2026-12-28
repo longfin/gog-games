@@ -1,9 +1,10 @@
-"""Search GOG offers, inspect a cart or add one reviewed product."""
+"""Search GOG offers and add or remove one reviewed cart product."""
 import hashlib
 import json
 import os
 import re
 import subprocess
+from contextlib import contextmanager
 from decimal import Decimal
 from pathlib import Path
 from urllib.parse import urlencode
@@ -12,7 +13,7 @@ from gog import Error, Parser, run_cli
 
 STORE = "https://www.gog.com"
 EMBED = "https://embed.gog.com"
-# Read-only URL allowlist. The add operation builds its own fixed URL.
+# Read-only URL allowlist. Each cart mutation has its own fixed route.
 READ_URLS = {
     "catalog": "https://catalog.gog.com/v1/catalog",
     "profile": EMBED + "/userData.json",
@@ -96,9 +97,7 @@ def owned_ids():
     return {product_id(i) for i in ids}
 
 
-def cart_state(session_fd=None):
-    data = read_json("cart", session_fd=session_fd)
-    user = profile(session_fd)
+def cart_items(data):
     rows = data["cart"]
     if isinstance(rows, dict):
         rows = list(rows.values())
@@ -110,6 +109,16 @@ def cart_state(session_fd=None):
         if pid in items or not isinstance(row["title"], str) or not row["title"]:
             raise Error("Ambiguous GOG cart entry.")
         items[pid] = {"product_id": pid, "title": row["title"]}
+        for key in ("slug", "edition"):
+            if isinstance(row.get(key), str) and row[key]:
+                items[pid][key] = row[key]
+    return items
+
+
+def cart_state(session_fd=None):
+    data = read_json("cart", session_fd=session_fd)
+    user = profile(session_fd)
+    items = cart_items(data)
     checksum = user["cart_checksum"]
     if (items or checksum is not None) and (not checksum or checksum != data["checksum"]):
         raise Error("Cart and account snapshots disagree. Refresh the cart.")
@@ -198,9 +207,8 @@ def add_url(pid):
     return EMBED + "/cart/add/" + product_id(pid)
 
 
-def add_once(pid, quote, account):
-    if account is None:
-        raise Error("The session account could not be identified. Use the manual link instead.")
+@contextmanager
+def checked_cart_session():
     jar = session_jar()
     # Keep the checked jar open so a simultaneous sign-in cannot replace the
     # filename between the final account check and curl opening its cookies.
@@ -209,8 +217,26 @@ def add_once(pid, quote, account):
         initial = os.fstat(fd)
         user, before = cart_state(fd)
         current = jar.stat()
-        if (not os.path.samestat(initial, current) or initial.st_ctime_ns != current.st_ctime_ns
-                or user["account"] != account or user["country"] != quote["market"]["country"]
+        if not os.path.samestat(initial, current) or initial.st_ctime_ns != current.st_ctime_ns:
+            raise Error("The website session changed. Preview again.")
+        yield fd, user, before
+
+
+def cart_readback(account):
+    try:
+        user, after = cart_state()
+    except (Error, OSError, ValueError, KeyError, TypeError):
+        return None, "cart_readback_unavailable"
+    if user["account"] != account:
+        return None, "account_changed"
+    return after, None
+
+
+def add_once(pid, quote, account):
+    if account is None:
+        raise Error("The session account could not be identified. Use the manual link instead.")
+    with checked_cart_session() as (fd, user, before):
+        if (user["account"] != account or user["country"] != quote["market"]["country"]
                 or user["currency"] != quote["market"]["currency"]
                 or personalized(user["offers"], pid) is not False):
             raise Error("The account or offer changed. Preview again.")
@@ -231,12 +257,9 @@ def add_once(pid, quote, account):
         except (Error, ValueError, KeyError, TypeError):
             pass
     result = {**quote, "status": "unconfirmed", "in_cart": None, "previous_items_preserved": None}
-    try:
-        after_user, after = cart_state()
-    except (Error, OSError, ValueError, KeyError, TypeError):
-        return {**result, "reason": "cart_readback_unavailable"}
-    if after_user["account"] != account:
-        return {**result, "reason": "account_changed"}
+    after, reason = cart_readback(account)
+    if after is None:
+        return {**result, "reason": reason}
     present = pid in after
     preserved = before.keys() <= after.keys()
     result.update(in_cart=present, previous_items_preserved=preserved)
@@ -248,6 +271,53 @@ def add_once(pid, quote, account):
         return {**result, "reason": "website_access_requires_user_action",
                 "next_step": "Review the cart on GOG. If the item is absent, use the manual link."}
     return {**result, "reason": "request_or_membership_unconfirmed"}
+
+
+def removal_preview(pid, user, items):
+    if user["account"] is None:
+        raise Error("The session account could not be identified for removal.")
+    review = {"action": "remove", "product_id": pid, "in_cart": pid in items}
+    if pid not in items:
+        return {**review, "status": "already_absent"}
+    binding = ["remove", user["account"], pid, user["country"], user["currency"],
+               user["cart_checksum"], items]
+    token = hashlib.sha256(json.dumps(binding, sort_keys=True).encode()).hexdigest()
+    return {**review, "product": items[pid], "other_item_count": len(items) - 1,
+            "status": "ready_for_review", "plan": token}
+
+
+def remove_once(pid, plan):
+    with checked_cart_session() as (fd, user, before):
+        review = removal_preview(pid, user, before)
+        if not review["in_cart"]:
+            return review
+        if plan != review["plan"]:
+            raise Error("The removal plan no longer matches the account, target or cart. Preview again.")
+        url = EMBED + "/cart/remove/" + product_id(pid)
+        proc = run_curl([*curl_args(f"/dev/fd/{fd}"), "--http1.1", "--url", url], fd)
+
+    expected = {key: item for key, item in before.items() if key != pid}
+    body, _, status = proc.stdout.rpartition(b"\n")
+    acknowledged = False
+    if proc.returncode == 0 and status == b"200":
+        try:
+            acknowledged = cart_items(json.loads(body)) == expected
+        except (Error, ValueError, KeyError, TypeError):
+            pass
+    result = {"action": "remove", "product": review["product"], "status": "unconfirmed",
+              "in_cart": None, "other_items_preserved": None}
+    after, reason = cart_readback(user["account"])
+    if after is None:
+        return {**result, "reason": reason}
+    preserved = all(after.get(key) == item for key, item in expected.items())
+    result.update(in_cart=pid in after, other_items_preserved=preserved)
+    if not preserved:
+        return {**result, "reason": "other_items_missing_or_changed"}
+    if status in {b"401", b"403", b"429"} or status.startswith(b"3"):
+        return {**result, "reason": "website_access_requires_user_action"}
+    if acknowledged and after == expected:
+        return {**result, "status": "removed"}
+    return {**result, "reason": "request_or_cart_change_unconfirmed"}
 
 
 def selection(args):
@@ -287,20 +357,25 @@ def selection(args):
 def main():
     parser = Parser(description=__doc__, allow_abbrev=False)
     modes = parser.add_subparsers(dest="command", required=True)
-    for cmd in ("search", "preview", "link", "add", "cart", "check"):
+    for cmd in ("search", "preview", "link", "add", "cart", "check", "preview-remove", "remove"):
         sub = modes.add_parser(cmd, allow_abbrev=False)
         if cmd in ("search", "preview", "link", "add"):
             sub.add_argument("--query", required=True, help="Catalog title search string")
             sub.add_argument("--page", type=int, default=1)
             sub.add_argument("--country", help="Two-letter country code")
             sub.add_argument("--currency", help="Three-letter currency code")
-        if cmd in ("preview", "link", "add", "check"):
+        if cmd in ("preview", "link", "add", "check", "preview-remove", "remove"):
             sub.add_argument("--product-id", required=True, help="Exact numeric store ID")
         if cmd == "search":
             sub.add_argument("--account", action="store_true", help="Include exact-ID ownership and cart membership")
-        if cmd in ("link", "add"):
+        if cmd in ("link", "add", "remove"):
             sub.add_argument("--plan", required=True, help="Fingerprint from the matching preview")
     args = parser.parse_args()
+    if args.command == "preview-remove":
+        pid = product_id(args.product_id)
+        return removal_preview(pid, *cart_state())
+    if args.command == "remove":
+        return remove_once(product_id(args.product_id), args.plan)
     if args.command == "search":
         user, cart = cart_state() if args.account else (None, {})
         owned = owned_ids() if args.account else set()
