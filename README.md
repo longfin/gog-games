@@ -35,7 +35,7 @@ Local-source installation was tested with skills CLI 1.12.2 for all three agent 
 
 ## Run the helpers directly
 
-From the installed skill directory, replace `example_game` with the exact ID returned by the library. Every helper prints JSON. A preview reads catalog metadata and checks free space without creating a game directory.
+From the installed skill directory, replace `example_game` with the exact ID returned by the library. Every helper prints JSON. A preview estimates the required space from the catalog. After transfer, the helper records the actual byte count. When GOG supplies checksum XML for the file, both its size and MD5 must match. Without XML, the file must match the catalog size.
 
 ```sh
 python3 scripts/library.py --query 'example'

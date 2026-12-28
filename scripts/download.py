@@ -62,6 +62,27 @@ def check_space(destination, needed):
     return free
 
 
+def checksum_metadata(xml, filename):
+    if xml.is_symlink():
+        raise Error("Invalid GOG checksum XML file.")
+    if not xml.exists():
+        return None
+    if not xml.is_file():
+        raise Error("Invalid GOG checksum XML file.")
+    try:
+        root = ET.parse(xml).getroot()
+    except (ET.ParseError, LookupError):
+        raise Error("Invalid GOG checksum XML.") from None
+    count = root.get("total_size", "")
+    md5 = root.get("md5", "").lower()
+    if (root.tag != "file" or root.get("name") != filename
+            or root.get("available", "1").lower() not in {"1", "true"}
+            or not re.fullmatch(r"[0-9]{1,19}", count) or int(count) == 0
+            or not re.fullmatch(r"[0-9a-f]{32}", md5)):
+        raise Error("Invalid GOG checksum metadata for the selected file.")
+    return int(count), md5
+
+
 def download(plan, dest):
     dest.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix=".gog-staging-", dir=dest.parent) as temp:
@@ -76,20 +97,20 @@ def download(plan, dest):
             invoke(["--download-file", remote_id, "--output-file", str(path),
                     "--directory", str(stage), "--xml-directory", str(xml_dir),
                     "--platform", "all", "--language", "all", "--include", "all"], transfer=True)
-            if not path.is_file() or path.is_symlink() or path.stat().st_size != f["bytes"]:
-                raise Error("Downloaded file missing or size mismatch. No bundle saved.")
-            sha, md5 = hashes(path)
+            if not path.is_file() or path.is_symlink():
+                raise Error("Downloaded file missing or not regular. No bundle saved.")
             xml = xml_dir / plan["owner"] / (path.name + ".xml")
-            expected = None
-            if xml.exists():
-                try:
-                    root = ET.parse(xml).getroot()
-                except ET.ParseError:
-                    raise Error("Invalid GOG checksum XML.") from None
-                expected = root.get("md5", "").lower()
-                if root.tag != "file" or not re.fullmatch("[0-9a-f]{32}", expected) or md5 != expected:
-                    raise Error("GOG checksum mismatch. No bundle saved.")
-            f.update(sha256=sha, gog_md5=expected)
+            metadata = checksum_metadata(xml, path.name)
+            catalog_bytes = f["bytes"]
+            expected_bytes, expected_md5 = metadata if metadata is not None else (catalog_bytes, None)
+            actual_bytes = path.stat().st_size
+            if actual_bytes != expected_bytes:
+                source = "GOG checksum XML" if metadata is not None else "catalog (no GOG checksum XML)"
+                raise Error(f"File size mismatch with {source}. No bundle saved.")
+            sha, md5 = hashes(path)
+            if expected_md5 is not None and md5 != expected_md5:
+                raise Error("GOG checksum mismatch. No bundle saved.")
+            f.update(bytes=actual_bytes, catalog_bytes=catalog_bytes, sha256=sha, gog_md5=expected_md5)
         (stage / RECEIPT).write_text(json.dumps({"format": 1, **plan}, indent=2) + "\n", encoding="utf-8")
         # Only replace the empty directory just reserved by this invocation. A
         # concurrent saver or an existing version wins the exclusive mkdir.
@@ -134,13 +155,14 @@ def main():
     dest = requested.resolve()
     plan["destination"] = str(dest)
     token = hashlib.sha256(json.dumps(plan, sort_keys=True).encode()).hexdigest()
-    total = sum(f["bytes"] for f in plan["files"])
-    free = check_space(dest, total)
+    estimate = sum(f["bytes"] for f in plan["files"])
+    free = check_space(dest, estimate)
     if not args.dry_run:
         if args.plan != token:
             raise Error("Plan changed or fingerprint is invalid. Preview this selection again.")
         download(plan, dest)
-    return {"dry_run": args.dry_run, "plan": token, "total_bytes": total, "free_bytes": free, **plan}
+    return {"dry_run": args.dry_run, "plan": token, "catalog_total_bytes": estimate,
+            "total_bytes": sum(f["bytes"] for f in plan["files"]), "free_bytes": free, **plan}
 
 
 if __name__ == "__main__":

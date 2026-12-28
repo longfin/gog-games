@@ -122,6 +122,32 @@ class Commands(unittest.TestCase):
             self.transfer("--platform", "linux", state=state, ok=False)
             self.assertEqual(list(self.dest.parent.iterdir()), [])
 
+    def test_stale_catalog_size_uses_matching_gog_xml(self):
+        flags = ["--platform", "linux"]
+        preview = self.preview(*flags, state="stale-size")
+        self.assertEqual(preview["total_bytes"], 13)
+        saved = self.cli("download", [*self.base, *flags, "--plan", preview["plan"]], "stale-size")
+        self.assertEqual(saved["catalog_total_bytes"], 13)
+        self.assertEqual(saved["total_bytes"], 14)
+        receipt = json.loads((self.dest / gog.RECEIPT).read_text())
+        self.assertEqual([(f["catalog_bytes"], f["bytes"]) for f in receipt["files"]], [(6, 7), (7, 7)])
+        verified = self.cli("verify", self.base)
+        self.assertTrue(verified["ok"])
+        self.assertTrue(all(f["status"] == "gog_md5_and_local_sha256" for f in verified["files"]))
+
+    def test_invalid_transfer_or_checksum_cannot_fall_back_to_catalog(self):
+        for state in ("wrong-xml-name", "wrong-xml-size", "broken-xml", "missing-xml-md5",
+                      "missing-xml-size", "bad-xml-size", "unavailable-xml", "stale-bad-hash",
+                      "missing-file"):
+            with self.subTest(state=state):
+                self.transfer("--platform", "linux", state=state, ok=False)
+                self.assertEqual(list(self.dest.parent.iterdir()), [])
+
+    def test_extra_without_xml_must_match_catalog_size(self):
+        error = self.transfer("--extra-id", "e1", state="stale-extra", ok=False)
+        self.assertIn("no GOG checksum XML", error["error"])
+        self.assertEqual(list(self.dest.parent.iterdir()), [])
+
     def test_local_defaults(self):
         for loc, expected in (("fr_FR.UTF-8", ["fr", "en"]), ("pt_BR", ["br", "en"]), ("C", ["en"])):
             with patch.dict(os.environ, {"LC_ALL": loc}):

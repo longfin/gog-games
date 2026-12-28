@@ -4,6 +4,7 @@ import hashlib
 import json
 import os
 import sys
+import xml.etree.ElementTree as ET
 from pathlib import Path
 
 args = sys.argv[1:]
@@ -47,6 +48,10 @@ def details():
         base["installers"][1]["name"] = "Alternative"
     if state == "catalog-changed":
         base["installers"][0]["version"] = "new"
+    if state in ("stale-size", "stale-bad-hash"):
+        base["installers"][0]["size"] = "6"
+    if state == "stale-extra":
+        base["extras"][0]["size"] = "9"
     return base
 
 
@@ -74,12 +79,23 @@ elif "--download-file" in args:
         print("PRIVATE_TEST_VALUE", file=sys.stderr)
         sys.exit(1)
     path = Path(option("--output-file"))
-    path.write_bytes(payload if state != "short" else b"x")
+    if state != "missing-file":
+        path.write_bytes(payload if state != "short" else b"x")
     if fid != "e1":
         xml = Path(option("--xml-directory")) / owner / (path.name + ".xml")
         xml.parent.mkdir(parents=True, exist_ok=True)
-        md5 = "0" * 32 if state == "bad-hash" else hashlib.md5(payload).hexdigest()
-        xml.write_text('<file md5="' + md5 + '" total_size="7"/>')
+        md5 = "0" * 32 if state in ("bad-hash", "stale-bad-hash") else hashlib.md5(payload).hexdigest()
+        attrs = {"md5": md5, "total_size": "6" if state == "wrong-xml-size" else "7",
+                 "name": "other.bin" if state == "wrong-xml-name" else path.name}
+        if state == "missing-xml-md5":
+            del attrs["md5"]
+        if state == "missing-xml-size":
+            del attrs["total_size"]
+        if state == "bad-xml-size":
+            attrs["total_size"] = "-1"
+        if state == "unavailable-xml":
+            attrs["available"] = "0"
+        xml.write_bytes(b"<file" if state == "broken-xml" else ET.tostring(ET.Element("file", attrs)))
 else:
     sys.exit(2)
 
