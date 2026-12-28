@@ -1,10 +1,10 @@
 # GOG Games
 
-Find games you own on GOG.com, preview every listed part of an offline installer, save one DLC or manual, and verify the saved files later. This unofficial Agent Skill uses LGOGDownloader. It has no affiliation with GOG or CD PROJEKT.
+Search GOG.com for games and DLC, compare regional prices, inspect your cart and prepare a link to add one selected edition. For games you own, preview offline installers, save a DLC or manual and verify the files later. This unofficial Agent Skill has no affiliation with GOG or CD PROJEKT.
 
 ## Requirements and sign-in
 
-Use Python 3.9 or newer and LGOGDownloader 3.21 on macOS or Linux. The helpers use the Python standard library. Windows is available as a target installer platform. Host testing covered macOS.
+Public store search requires Python 3.9 or newer and curl on PATH. Install curl with `brew install curl` or `sudo apt install curl` if needed. Account reads and downloads use the LGOGDownloader 3.21 session on macOS or Linux. Windows is available as a target installer platform. Host testing covered macOS.
 
 On macOS with Homebrew, run `brew install python lgogdownloader`. Linuxbrew provides the same formula. On Debian or Ubuntu, run `sudo apt install python3 lgogdownloader` and check `lgogdownloader --version`. Distribution versions vary. If yours predates 3.21, use Homebrew on Linux or the upstream build instructions. [Homebrew formula](https://formulae.brew.sh/formula/lgogdownloader/) · [LGOGDownloader source and build instructions](https://github.com/Sude-/lgogdownloader)
 
@@ -17,7 +17,7 @@ lgogdownloader --check-login-status
 
 ## Install the skill
 
-From the project where you want to use the skill, run the following with Node.js, npm and Git installed. Access to `longfin/gog-games` is required while the repository is private. Configure a Git credential method that can read the repository first.
+From the project where you want to use the skill, install the public repository with Node.js, npm and Git.
 
 ```sh
 DISABLE_TELEMETRY=1 npx skills add longfin/gog-games --skill gog-games --agent codex
@@ -31,9 +31,23 @@ Substitute `claude-code` or `openclaw` for `codex` to choose another agent. For 
 | Claude Code | Run `/gog-games Find the manual for my selected edition.` |
 | OpenClaw | Ask the workspace agent to use `gog-games` to preview an installer. Its execution environment needs access to the local CLI and GOG session. |
 
-Local-source installation was tested with skills CLI 1.12.2 for all three agent targets. The command-line helpers were exercised directly. Interactive agent sessions and the private remote-install flow were not exercised. OpenClaw also supports a workspace copy at `skills/gog-games/`. [Codex skills](https://developers.openai.com/codex/skills) · [Claude Code skills](https://code.claude.com/docs/en/skills) · [OpenClaw skills](https://docs.openclaw.ai/tools/skills)
+Local-source installation was tested with skills CLI 1.12.2 for all three agent targets. The command-line helpers were exercised directly. OpenClaw also supports a workspace copy at `skills/gog-games/`. [Codex skills](https://developers.openai.com/codex/skills) · [Claude Code skills](https://code.claude.com/docs/en/skills) · [OpenClaw skills](https://docs.openclaw.ai/tools/skills)
 
-## Run the helpers directly
+## Search the store and prepare a cart link
+
+Run these commands from the installed skill directory. Use a search title and numeric product ID from the same result page. The example ID is synthetic.
+
+```sh
+python3 scripts/store.py search --query 'Example' --country US --currency USD
+python3 scripts/store.py search --query 'Example' --account
+python3 scripts/store.py cart
+python3 scripts/store.py preview --query 'Example' --product-id 101
+python3 scripts/store.py link --query 'Example' --product-id 101 --plan 'COPIED_FINGERPRINT'
+```
+
+The link command rechecks the exact offer, ownership and cart membership. Open the returned URL yourself in the browser signed into the same account. Then run `python3 scripts/store.py check --product-id 101` to confirm the item is present. Every CLI operation is read-only on GOG. [Regional pricing, credentials and cart support](references/store.md)
+
+## Download and verify owned files
 
 From the installed skill directory, replace `example_game` with the exact ID returned by the library. Every helper prints JSON. A preview estimates the required space from the catalog. After transfer, the helper records the actual byte count. When GOG supplies checksum XML for the file, both its size and MD5 must match. Without XML, the file must match the catalog size.
 
